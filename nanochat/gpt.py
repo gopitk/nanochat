@@ -9,6 +9,7 @@ Notable features:
 - no learnable params in rmsnorm
 - no bias in linear layers
 - Group-Query Attention (GQA) support for more efficient inference
+- MXFP8 quantized training with NVIDIA Transformer Engine
 """
 
 import math
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import transformer_engine.pytorch as te
 
 from nanochat.common import get_dist_info, print0
 from nanochat.muon import Muon, DistMuon
@@ -58,10 +60,11 @@ class CausalSelfAttention(nn.Module):
         self.head_dim = self.n_embd // self.n_head
         assert self.n_embd % self.n_head == 0
         assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
-        self.c_q = nn.Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
-        self.c_k = nn.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.c_v = nn.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=False)
+        # Use Transformer Engine Linear layers for MXFP8 support
+        self.c_q = te.Linear(self.n_embd, self.n_head * self.head_dim, bias=False, params_dtype=torch.bfloat16)
+        self.c_k = te.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False, params_dtype=torch.bfloat16)
+        self.c_v = te.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False, params_dtype=torch.bfloat16)
+        self.c_proj = te.Linear(self.n_embd, self.n_embd, bias=False, params_dtype=torch.bfloat16)
 
     def forward(self, x, cos_sin, kv_cache):
         B, T, C = x.size()
@@ -113,8 +116,9 @@ class CausalSelfAttention(nn.Module):
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.c_fc = nn.Linear(config.n_embd, 4 * config.n_embd, bias=False)
-        self.c_proj = nn.Linear(4 * config.n_embd, config.n_embd, bias=False)
+        # Use Transformer Engine Linear layers for MXFP8 support
+        self.c_fc = te.Linear(config.n_embd, 4 * config.n_embd, bias=False, params_dtype=torch.bfloat16)
+        self.c_proj = te.Linear(4 * config.n_embd, config.n_embd, bias=False, params_dtype=torch.bfloat16)
 
     def forward(self, x):
         x = self.c_fc(x)
@@ -143,7 +147,8 @@ class GPT(nn.Module):
             "wte": nn.Embedding(config.vocab_size, config.n_embd),
             "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
-        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+        # Use Transformer Engine Linear for lm_head for MXFP8 support
+        self.lm_head = te.Linear(config.n_embd, config.vocab_size, bias=False, params_dtype=torch.bfloat16)
         # To support meta device initialization, we init the rotary embeddings here, but it's fake
         # As for rotary_seq_len, these rotary embeddings are pretty small/cheap in memory,
         # so let's just over-compute them, but assert fail if we ever reach that amount.
@@ -171,7 +176,8 @@ class GPT(nn.Module):
             self.transformer.wte.to(dtype=torch.bfloat16)
 
     def _init_weights(self, module):
-        if isinstance(module, nn.Linear):
+        # Handle both nn.Linear and te.Linear
+        if isinstance(module, (nn.Linear, te.Linear)):
             # https://arxiv.org/pdf/2310.17813
             fan_out = module.weight.size(0)
             fan_in = module.weight.size(1)

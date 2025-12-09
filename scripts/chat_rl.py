@@ -22,6 +22,8 @@ import re
 import wandb
 import torch
 import torch.distributed as dist
+import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import Format, MXFP8BlockScaling
 
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, DummyWandb
 from nanochat.checkpoint_manager import save_checkpoint, load_model
@@ -58,6 +60,10 @@ ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init()
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 dtype = torch.float32 if dtype == 'float32' else torch.bfloat16
 autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=dtype)
+
+# Create MXFP8 recipe for Transformer Engine (B200 GPU feature)
+fp8_recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
+fp8_group = dist.group.WORLD if ddp else None
 
 # wandb logging init
 use_dummy_wandb = run == "dummy" or not master_process
@@ -97,7 +103,9 @@ def get_batch():
         for sampling_step in range(num_sampling_steps):
             seed = hash((step, example_idx, sampling_step)) & 0x7FFFFFFF # positive half of int32
             with autocast_ctx:
-                generated_token_sequences_batch, masks_batch = engine.generate_batch(
+                # Use MXFP8 autocast for generation
+                with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                    generated_token_sequences_batch, masks_batch = engine.generate_batch(
                     tokens,
                     num_samples=device_batch_size,
                     max_tokens=max_new_tokens,
@@ -221,8 +229,10 @@ for step in range(num_steps):
         model.eval()
         passk = torch.zeros(device_batch_size, device=device) # pass@k for k=1..device_batch_size
         with autocast_ctx:
-            records_iter = run_gsm8k_eval(val_task, tokenizer, engine, num_samples=device_batch_size, max_examples=eval_examples, temperature=1.0)
-            records = list(records_iter) # collect all records
+            # Use MXFP8 autocast for evaluation
+            with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                records_iter = run_gsm8k_eval(val_task, tokenizer, engine, num_samples=device_batch_size, max_examples=eval_examples, temperature=1.0)
+                records = list(records_iter) # collect all records
         for k in range(1, device_batch_size + 1):
             passk[k - 1] = sum(any(o["is_correct"] for o in r["outcomes"][:k]) for r in records)
         num_records = torch.tensor(len(records), dtype=torch.long, device=device)
@@ -258,7 +268,9 @@ for step in range(num_steps):
             advantages = advantages_all[b0:b1]
             # Calculate log probabilities. Note that the loss calculates NLL = -logp, so we negate
             with autocast_ctx:
-                logp = -model(inputs, targets, loss_reduction='none').view_as(inputs) # (B, T)
+                # Use MXFP8 autocast for forward pass
+                with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                    logp = -model(inputs, targets, loss_reduction='none').view_as(inputs) # (B, T)
             # Calculate the PG objective. Note that ignore_index=-1 ensures that invalid tokens have loss 0.
             pg_obj = (logp * advantages.unsqueeze(-1)).sum()
             # normalize by the number of valid tokens, number of passes, and examples_per_rank

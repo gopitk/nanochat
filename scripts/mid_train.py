@@ -16,6 +16,8 @@ import time
 import wandb
 import torch
 from contextlib import nullcontext
+import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import Format, MXFP8BlockScaling
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint
@@ -60,6 +62,10 @@ master_process = ddp_rank == 0
 autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16) if device_type == "cuda" else nullcontext()
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
+
+# Create MXFP8 recipe for Transformer Engine (B200 GPU feature)
+fp8_recipe = MXFP8BlockScaling(fp8_format=Format.E4M3) if device_type == "cuda" else None
+fp8_group = dist.group.WORLD if ddp else None
 
 # wandb logging init
 use_dummy_wandb = run == "dummy" or not master_process
@@ -193,7 +199,9 @@ while True:
         val_loader = build_val_loader()
         eval_steps = eval_tokens // (device_batch_size * max_seq_len * ddp_world_size)
         with autocast_ctx:
-            val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+            # Use MXFP8 autocast for validation
+            with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
@@ -239,7 +247,9 @@ while True:
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
         with autocast_ctx:
-            loss = model(x, y)
+            # Use MXFP8 autocast for quantized training on B200 GPUs
+            with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                loss = model(x, y)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         loss.backward()

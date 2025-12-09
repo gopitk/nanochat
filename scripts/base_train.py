@@ -18,6 +18,9 @@ from contextlib import nullcontext
 
 import wandb
 import torch
+import torch.distributed as dist
+import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import Format, MXFP8BlockScaling
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.dataloader import tokenizing_distributed_data_loader, tokenizing_distributed_data_loader_with_state
@@ -75,6 +78,10 @@ master_process = ddp_rank == 0 # this process will do logging, checkpointing etc
 autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16) if device_type == "cuda" else nullcontext()
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
+
+# Create MXFP8 recipe for Transformer Engine (B200 GPU feature)
+fp8_recipe = MXFP8BlockScaling(fp8_format=Format.E4M3) if device_type == "cuda" else None
+fp8_group = dist.group.WORLD if ddp else None
 
 # wandb logging init
 use_dummy_wandb = run == "dummy" or not master_process
@@ -221,7 +228,9 @@ while True:
         val_loader = build_val_loader()
         eval_steps = eval_tokens // (device_batch_size * max_seq_len * ddp_world_size)
         with autocast_ctx:
-            val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+            # Use MXFP8 autocast for evaluation as well
+            with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
@@ -239,7 +248,9 @@ while True:
     if core_metric_every > 0 and (last_step or (step > 0 and step % core_metric_every == 0)):
         model.eval()
         with autocast_ctx:
-            results = evaluate_model(orig_model, tokenizer, device, max_per_task=core_metric_max_per_task)
+            # Use MXFP8 autocast for evaluation
+            with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                results = evaluate_model(orig_model, tokenizer, device, max_per_task=core_metric_max_per_task)
         print0(f"Step {step:05d} | CORE metric: {results['core_metric']:.4f}")
         wandb_run.log({
             "step": step,
@@ -266,7 +277,9 @@ while True:
         for prompt in prompts:
             tokens = tokenizer(prompt, prepend="<|bos|>")
             with autocast_ctx:
-                sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
+                # Use MXFP8 autocast for inference as well
+                with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                    sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
             print0(tokenizer.decode(sample[0]))
         model.train()
 
@@ -305,7 +318,9 @@ while True:
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
         with autocast_ctx:
-            loss = model(x, y)
+            # Use MXFP8 autocast for quantized training on B200 GPUs
+            with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                loss = model(x, y)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         loss.backward()

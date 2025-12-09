@@ -16,6 +16,8 @@ import wandb
 import torch
 import torch.distributed as dist
 from contextlib import nullcontext
+import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import Format, MXFP8BlockScaling
 
 from nanochat.common import compute_init, compute_cleanup, get_base_dir, print0, DummyWandb, autodetect_device_type
 from nanochat.checkpoint_manager import load_model
@@ -67,6 +69,10 @@ ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type
 master_process = ddp_rank == 0
 ptdtype = torch.float32 if dtype == 'float32' else torch.bfloat16
 autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=ptdtype) if device_type == "cuda" else nullcontext()
+
+# Create MXFP8 recipe for Transformer Engine (B200 GPU feature)
+fp8_recipe = MXFP8BlockScaling(fp8_format=Format.E4M3) if device_type == "cuda" else None
+fp8_group = dist.group.WORLD if ddp else None
 
 # wandb logging init
 use_dummy_wandb = run == "dummy" or not master_process
@@ -179,7 +185,9 @@ for step in range(num_iterations):
         for _ in range(eval_steps):
             val_inputs, val_targets = next(val_iter)
             with torch.no_grad(), autocast_ctx:
-                loss = model(val_inputs, val_targets)
+                # Use MXFP8 autocast for validation
+                with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                    loss = model(val_inputs, val_targets)
             losses.append(loss)
         val_loss = torch.stack(losses).mean() # average over eval_steps
         if ddp:
@@ -197,9 +205,11 @@ for step in range(num_iterations):
         model.eval()
         metrics = {}
         with torch.no_grad(), autocast_ctx:
-            # note that because these are inside no_grad, we can usually afford to at least ~2X the batch size
-            metrics["mmlu_acc"] = run_chat_eval("MMLU", model, tokenizer, engine, batch_size=device_batch_size*2, max_problems=eval_metrics_max_problems)
-            metrics["arc_easy_acc"] = run_chat_eval("ARC-Easy", model, tokenizer, engine, batch_size=device_batch_size*2, max_problems=eval_metrics_max_problems)
+            # Use MXFP8 autocast for evaluation metrics
+            with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                # note that because these are inside no_grad, we can usually afford to at least ~2X the batch size
+                metrics["mmlu_acc"] = run_chat_eval("MMLU", model, tokenizer, engine, batch_size=device_batch_size*2, max_problems=eval_metrics_max_problems)
+                metrics["arc_easy_acc"] = run_chat_eval("ARC-Easy", model, tokenizer, engine, batch_size=device_batch_size*2, max_problems=eval_metrics_max_problems)
         metrics_str = ', '.join(f'{k}: {v:.6f}' for k, v in metrics.items())
         print0(f"Step {step:05d} | {metrics_str}")
         wandb_run.log({
@@ -216,7 +226,9 @@ for step in range(num_iterations):
     for micro_step in range(grad_accum_steps):
         train_inputs, train_targets = next(train_iter)
         with autocast_ctx:
-            loss = model(train_inputs, train_targets)
+            # Use MXFP8 autocast for quantized training on B200 GPUs
+            with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                loss = model(train_inputs, train_targets)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         loss.backward() # accumulate the gradient
