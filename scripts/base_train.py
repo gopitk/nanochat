@@ -18,6 +18,10 @@ from contextlib import nullcontext
 
 import wandb
 import torch
+from torchao.quantization import quantize_
+import torchao.prototype.mx_formats
+from torchao.prototype.mx_formats.config import  ScaleCalculationMode
+from torchao.prototype.mx_formats import MXLinearConfig, MXGemmKernelChoice
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.dataloader import tokenizing_distributed_data_loader, tokenizing_distributed_data_loader_with_state
@@ -129,7 +133,21 @@ if resuming:
     del model_data # free up this memory after the copy
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
-model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
+gemm_kernel_choice = MXGemmKernelChoice.CUBLAS
+scale_calculation_mode = ScaleCalculationMode.FLOOR
+use_mxfp8=True
+
+if use_mxfp8:
+    config = MXLinearConfig(
+    elem_dtype=torch.float8_e4m3fn,
+    block_size=32,
+    gemm_kernel_choice=gemm_kernel_choice,
+    scale_calculation_mode=scale_calculation_mode,
+    )
+    quantize_(model, config)
+
+model = torch.compile(model,         mode="max-autotune-no-cudagraphs",          # enables kernel autotune + CUDA graphs on GPU
+        dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
 num_params = sum(p.numel() for p in model.parameters())
 print0(f"Number of parameters: {num_params:,}")
 num_flops_per_token = model.estimate_flops()
@@ -205,7 +223,6 @@ if not resuming:
 else:
     step = meta_data["step"]
     loop_state = meta_data["loop_state"]
-    val_bpb = meta_data["val_bpb"]
     min_val_bpb = loop_state["min_val_bpb"]
     smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
