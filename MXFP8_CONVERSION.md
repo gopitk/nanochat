@@ -1,6 +1,6 @@
-# MXFP8 Quantized Training Conversion
+# MXFP8 / NVFP4 Quantized Training Conversion
 
-This repository has been converted to use NVIDIA's MXFP8 block scaling quantization for training on B200 GPUs using the Transformer Engine library.
+This repository has been converted to use NVIDIA's MXFP8 and NVFP4 block scaling quantization for training on B200 GPUs using the Transformer Engine library.
 
 ## What Changed
 
@@ -17,8 +17,9 @@ All training scripts have been updated to wrap forward passes with MXFP8 autocas
 
 #### `scripts/base_train.py` (Base Model Pretraining)
 - Added Transformer Engine imports
-- Created MXFP8 recipe: `MXFP8BlockScaling(fp8_format=Format.E4M3)`
-- Wrapped all forward passes (training, validation, evaluation, sampling) with `te.fp8_autocast()`
+- Introduced a `quant_recipe` configuration so MXFP8 remains the default while `nvfp4` can also be selected via CLI/configurator
+- Created the corresponding Transformer Engine recipe: `MXFP8BlockScaling(fp8_format=Format.E4M3)` or `NVFP4BlockScaling(disable_rht=True)` when `quant_recipe="nvfp4"`
+- Wrapped all forward passes (training, validation, evaluation, sampling) with `te.autocast()` (no-op when not running CUDA)
 
 #### `scripts/mid_train.py` (Midtraining)
 - Added Transformer Engine imports
@@ -38,27 +39,43 @@ All training scripts have been updated to wrap forward passes with MXFP8 autocas
 ### 3. Dependencies (`pyproject.toml`)
 - Added `transformer-engine[pytorch]>=2.0.0` to dependencies
 
-## MXFP8 Block Scaling Recipe
+## Quantization Recipes
 
-The conversion uses NVIDIA's MXFP8 Block Scaling format, which is specifically designed for B200 GPUs:
+`scripts/base_train.py` now exposes a `quant_recipe` knob (default `mxfp8`) so you can pick the block-scaling recipe best suited for your hardware.
 
 ```python
-from transformer_engine.common.recipe import Format, MXFP8BlockScaling
+from transformer_engine.common.recipe import Format, MXFP8BlockScaling, NVFP4BlockScaling
 
-fp8_recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
+fp8_recipe = (
+  MXFP8BlockScaling(fp8_format=Format.E4M3)
+  if quant_recipe == "mxfp8"
+  else NVFP4BlockScaling(disable_rht=True)
+)
 ```
 
-**Key Features:**
+The code builds the recipe only on CUDA devices. When CUDA is unavailable the recipe is `None` and `te.fp8_autocast` becomes a no-op.
+
+### MXFP8 Features
 - **Format**: E4M3 (4-bit exponent, 3-bit mantissa)
 - **Block-level scaling**: More efficient than tensor-level scaling
 - **B200 optimized**: Takes advantage of new hardware capabilities
 
+### NVFP4 Features
+- **Target**: NVFP4-capable platforms (e.g., Hopper/Nvidia L4) in addition to the existing MXFP8 path
+- **Block scaling**: Transformer Engine’s NVFP4 recipe with `disable_rht=True` to match the existing workflow. Currently there is an error that RHT requires input to be in BF16 hence this is disabled. (TODO)
+- **Interchangeable with MXFP8**: switchable through the `quant_recipe` configurator key without modifying code
+- **To run in NVFP4**: set `quant_recipe="nvfp4"` in the config or CLI args. Example command line for pre-training (after initial; data download and prep step in speedrun.sh):
+```
+torchrun --standalone --nproc_per_node=1 -m scripts.base_train -- --depth=32 --device_batch_size=16  --run=dummy --quant_recipe=nvfp4
+```
+
+
 ## Usage Pattern
 
-All forward passes are wrapped with the MXFP8 autocast context:
+All forward passes are wrapped with the MXFP8 / NVFP4 autocast context:
 
 ```python
-with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+with te.autocast(enabled=(quant_recipe is not None), recipe=quant_recipe, amax_reduction_group=ddp_group):
     output = model(input)
 ```
 

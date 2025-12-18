@@ -20,7 +20,7 @@ import wandb
 import torch
 import torch.distributed as dist
 import transformer_engine.pytorch as te
-from transformer_engine.common.recipe import Format, MXFP8BlockScaling
+from transformer_engine.common.recipe import Format, MXFP8BlockScaling, NVFP4BlockScaling
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.dataloader import tokenizing_distributed_data_loader, tokenizing_distributed_data_loader_with_state
@@ -65,9 +65,18 @@ sample_every = 2000 # every how many steps to sample from the model
 save_every = -1 # every how many steps to save model checkpoints (-1 = disable, and save only at the end of the run)
 # Output
 model_tag = "" # optionally override the model tag for the output checkpoint directory name
+# Transformer Engine quantization recipe selection (mxfp8 or nvfp4)
+quant_recipe = "mxfp8"
+SUPPORTED_QUANT_RECIPES = ("mxfp8", "nvfp4")
 # now allow CLI to override the settings via the configurator lol
 config_keys = [k for k,v in globals().items() if not k.startswith('_') and isinstance(v, (int, float, bool, str))]
 exec(open(os.path.join('nanochat', 'configurator.py')).read()) # overrides from command line or config file
+# normalize the recipe choice so we can safely assume a lowercase string
+if not isinstance(quant_recipe, str):
+    raise ValueError(f"quant_recipe must be str, got {type(quant_recipe).__name__}")
+quant_recipe = quant_recipe.lower()
+if quant_recipe not in SUPPORTED_QUANT_RECIPES:
+    raise ValueError(f"quant_recipe must be one of {SUPPORTED_QUANT_RECIPES}, got {quant_recipe}")
 user_config = {k: globals()[k] for k in config_keys} # will be useful for logging
 # -----------------------------------------------------------------------------
 
@@ -79,9 +88,15 @@ autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16)
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 
-# Create MXFP8 recipe for Transformer Engine (B200 GPU feature)
-fp8_recipe = MXFP8BlockScaling(fp8_format=Format.E4M3) if device_type == "cuda" else None
-fp8_group = dist.group.WORLD if ddp else None
+# Create a Transformer Engine recipe based on the requested quantization mode
+ddp_group = dist.group.WORLD if ddp else None
+lowbit_recipe = None
+if device_type == "cuda":
+	lowbit_recipe = MXFP8BlockScaling(fp8_format=Format.E4M3) if quant_recipe == "mxfp8" else NVFP4BlockScaling(disable_rht=True)
+else:
+	print0(f"quantization recipe {quant_recipe} ignored on non-CUDA device ({device_type}).")
+if lowbit_recipe is not None:
+	print0(f"Using Transformer Engine recipe: {quant_recipe}")
 
 # wandb logging init
 use_dummy_wandb = run == "dummy" or not master_process
@@ -229,7 +244,7 @@ while True:
         eval_steps = eval_tokens // (device_batch_size * max_seq_len * ddp_world_size)
         with autocast_ctx:
             # Use MXFP8 autocast for evaluation as well
-            with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+            with te.autocast(enabled=(lowbit_recipe is not None), recipe=lowbit_recipe, amax_reduction_group=ddp_group):
                 val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
         if val_bpb < min_val_bpb:
@@ -249,7 +264,7 @@ while True:
         model.eval()
         with autocast_ctx:
             # Use MXFP8 autocast for evaluation
-            with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+            with te.autocast(enabled=(lowbit_recipe is not None), recipe=lowbit_recipe, amax_reduction_group=ddp_group):
                 results = evaluate_model(orig_model, tokenizer, device, max_per_task=core_metric_max_per_task)
         print0(f"Step {step:05d} | CORE metric: {results['core_metric']:.4f}")
         wandb_run.log({
@@ -278,7 +293,7 @@ while True:
             tokens = tokenizer(prompt, prepend="<|bos|>")
             with autocast_ctx:
                 # Use MXFP8 autocast for inference as well
-                with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+                with te.autocast(enabled=(lowbit_recipe is not None), recipe=lowbit_recipe, amax_reduction_group=ddp_group):
                     sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
             print0(tokenizer.decode(sample[0]))
         model.train()
@@ -319,7 +334,7 @@ while True:
     for micro_step in range(grad_accum_steps):
         with autocast_ctx:
             # Use MXFP8 autocast for quantized training on B200 GPUs
-            with te.fp8_autocast(enabled=(fp8_recipe is not None), fp8_recipe=fp8_recipe, fp8_group=fp8_group):
+            with te.autocast(enabled=(lowbit_recipe is not None), recipe=lowbit_recipe, amax_reduction_group=ddp_group):
                 loss = model(x, y)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
